@@ -3,14 +3,15 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Debugger 拦截脚本 - 快速工具</title>
+    <title>Debugger 拦截脚本（增强版） - 快速工具</title>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css" rel="stylesheet" />
     <style>
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             background-color: #f0f2f5;
             display: flex;
-            justify-content: center;
+            flex-direction: column;
+            align-items: center;
             padding: 40px 20px;
         }
         .card {
@@ -21,6 +22,7 @@
             box-shadow: 0 8px 30px rgba(0,0,0,0.1);
             overflow: hidden;
         }
+        .card + .card { margin-top: 28px; }
         .header {
             padding: 20px 30px;
             background: #2c3e50;
@@ -39,6 +41,8 @@
             cursor: pointer;
             font-size: 14px;
             transition: background 0.3s;
+            flex-shrink: 0;
+            margin-left: 12px;
         }
         .copy-btn:hover { background: #2980b9; }
         .copy-btn.success { background: #27ae60; }
@@ -60,6 +64,18 @@
             border-bottom: 1px solid #ffe58f;
             color: #856404;
             font-size: 13px;
+            line-height: 1.7;
+        }
+        .tip ul {
+            margin: 4px 0 4px 18px;
+            padding: 0;
+        }
+        .tip li { margin: 2px 0; }
+        .tip code {
+            background: rgba(0,0,0,0.06);
+            padding: 1px 5px;
+            border-radius: 3px;
+            font-size: 12px;
         }
     </style>
 </head>
@@ -67,39 +83,195 @@
 
 <div class="card">
     <div class="header">
-        <h2>Debugger 屏蔽脚本</h2>
+        <h2>Debugger 屏蔽脚本 · v2 增强版</h2>
         <button class="copy-btn" id="copyBtn">一键复制代码</button>
     </div>
     <div class="tip">
-        💡 提示：在控制台（Console）粘贴此脚本可绕过动态生成的 debugger 断点。
+        💡 <b>用法：</b>页面正被 debugger 断住时，先按 <b>Ctrl+F8</b>（停用断点）或 <b>F8</b>（恢复执行）让控制台可以输入，再粘贴本脚本回车。<br>
+        v2 适配范围：
+        <ul>
+            <li><code>new Function('debugger')</code> 与 <code>(fn).constructor('debugger')</code> 动态构造</li>
+            <li><code>eval('debugger')</code> / <code>window.eval</code> / <code>execScript</code>（瑞数类站点主路径）</li>
+            <li><code>setTimeout / setInterval</code> 字符串回调注入</li>
+            <li>Unicode / hex 转义混淆的 debugger 字符串</li>
+            <li><b>全量清理已注册的定时器 / rAF，掐断"已经在跑"的 debugger 循环</b></li>
+            <li>原生 <code>toString</code> 伪装 + 2 秒看门狗自动补装，防站点检测 / 还原</li>
+        </ul>
+        ⚠️ 副作用：清理定时器会顺带停掉页面自己的倒计时 / 轮询，点击页面相应按钮即可恢复。
+        若站点（瑞数类）开机时已把原生引用存进闭包，事后注入拦不到其内部调用——请改用下方根治版，或在断点行号上右键 → <b>Never pause here</b>。
     </div>
     <div class="code-container">
         <pre><code class="language-javascript" id="codeBlock">(function() {
-    // 1. 保存原始 Function 的引用
-    const RawFunction = window.Function;
+    // ============ Anti-Debugger Shield v2 ============
+    // 覆盖: Function / eval / execScript / 定时器字符串回调 / 已注册的 debugger 循环
 
-    // 2. 定义统一的拦截逻辑
-    const hookedFunction = function() {
-        const body = arguments[arguments.length - 1];
-        
-        // 拦截包含 "debugger" 字样的动态函数构造
-        if (typeof body === 'string' && body.includes('bugger')) {
-            // console.warn("已拦截动态 debugger 注入");
-            return function() {}; 
+    // 防重复注入
+    if (window.__antiDbgShield__) {
+        console.log('[Anti-Debug] 防护已在运行，无需重复注入');
+        return;
+    }
+    window.__antiDbgShield__ = true;
+
+    // ---------- 1. 先保存原始引用（必须最先执行） ----------
+    var RawFunction      = window.Function;
+    var RawEval          = window.eval;
+    var RawExecScript    = window.execScript;   // IE 专用，Chrome/Firefox 下为 undefined
+    var RawSetTimeout    = window.setTimeout;
+    var RawSetInterval   = window.setInterval;
+    var RawClearTimeout  = window.clearTimeout;
+    var RawClearInterval = window.clearInterval;
+    var RawRAF           = window.requestAnimationFrame;
+    var RawCAF           = window.cancelAnimationFrame;
+
+    var noop = function() {};
+
+    // ---------- 2. 判断代码片段里是否藏着 debugger ----------
+    function hasDebugger(code) {
+        if (typeof code !== 'string' || !code) return false;
+        // 直接包含（"bugger" 同时命中 debugger / 首字母被拆开等写法）
+        if (code.indexOf('bugger') !== -1) return true;
+        // 反转 \uXXXX / \xNN 转义混淆后再查一遍
+        try {
+            if (code.indexOf('\\u') !== -1 || code.indexOf('\\x') !== -1) {
+                var decoded = unescape(
+                    code.replace(/\\u/g, '%u').replace(/\\x/g, '%')
+                );
+                if (decoded.indexOf('bugger') !== -1) return true;
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    // ---------- 3. 把 hook 伪装成原生函数，防止站点检测后还原/报复 ----------
+    function disguise(fn, name) {
+        try {
+            fn.toString = function() {
+                return 'function ' + name + '() { [native code] }';
+            };
+            Object.defineProperty(fn, 'name', {
+                value: name, configurable: true
+            });
+        } catch (e) {}
+        return fn;
+    }
+
+    // ---------- 4. Hook Function 构造器 ----------
+    // 拦截 new Function('debugger') / Function('debugger')
+    var HookFunction = function Function() {
+        var body = arguments[arguments.length - 1];
+        if (hasDebugger(body)) {
+            // console.warn('[Anti-Debug] 已拦截动态 Function 注入 debugger');
+            return noop;
         }
-        
         return RawFunction.apply(this, arguments);
     };
+    HookFunction.prototype = RawFunction.prototype;
+    // 让 (function(){}).constructor('debugger') 等原型链路径也走 hook
+    try { RawFunction.prototype.constructor = HookFunction; } catch (e) {}
+    disguise(HookFunction, 'Function');
 
-    // 3. 修复原型链
-    hookedFunction.prototype = RawFunction.prototype;
-    hookedFunction.prototype.constructor = hookedFunction;
+    // ---------- 5. Hook eval ----------
+    // 瑞数等商业反爬脚本主要走 window.eval 注入 debugger
+    var HookEval = function eval(code) {
+        if (hasDebugger(code)) {
+            // console.warn('[Anti-Debug] 已拦截 eval 注入 debugger');
+            return undefined;
+        }
+        // 注意: 经此转发的 eval 统一在全局作用域执行（对绝大多数站点无影响）
+        return RawEval.call(window, code);
+    };
+    disguise(HookEval, 'eval');
 
-    // 4. 全局替换
-    window.Function = hookedFunction;
-    
-    console.log("Debugger 拦截系统已整合就绪");
+    // IE 老路径 execScript
+    var HookExecScript = RawExecScript ? function execScript(code) {
+        if (hasDebugger(code)) return true;
+        return RawExecScript.call(window, code);
+    } : null;
+    if (HookExecScript) disguise(HookExecScript, 'execScript');
+
+    // ---------- 6. Hook setTimeout / setInterval（字符串回调） ----------
+    function wrapTimer(raw, name) {
+        return disguise(function(handler) {
+            // 拦截 setTimeout('debugger', 100) 这类字符串回调
+            if (typeof handler === 'string' && hasDebugger(handler)) {
+                arguments[0] = noop;
+            }
+            return raw.apply(window, arguments);
+        }, name);
+    }
+    var HookSetTimeout  = wrapTimer(RawSetTimeout, 'setTimeout');
+    var HookSetInterval = wrapTimer(RawSetInterval, 'setInterval');
+
+    // ---------- 7. 安装 hook ----------
+    function install() {
+        try { window.Function    = HookFunction;    } catch (e) {}
+        try { window.eval        = HookEval;        } catch (e) {}
+        if (HookExecScript) {
+            try { window.execScript = HookExecScript; } catch (e) {}
+        }
+        try { window.setTimeout  = HookSetTimeout;  } catch (e) {}
+        try { window.setInterval = HookSetInterval; } catch (e) {}
+    }
+    install();
+
+    // ---------- 8. 掐断"已经注册"的 debugger 循环（关键步骤） ----------
+    // 事后注入无法拦截站点开机时用原始引用注册的定时器，
+    // 只能按 id 全量清一遍（浏览器里 timer id 是从 1 开始的自增整数）
+    (function killExisting() {
+        var count = 0;
+        try {
+            var maxId = RawSetTimeout.call(window, noop, 0);
+            RawClearTimeout.call(window, maxId);
+            for (var i = 1; i &lt; maxId; i++) {
+                RawClearInterval.call(window, i);
+                RawClearTimeout.call(window, i);
+                count++;
+            }
+        } catch (e) {}
+        if (typeof RawRAF === 'function' &amp;&amp; typeof RawCAF === 'function') {
+            try {
+                var maxRaf = RawRAF.call(window, noop);
+                RawCAF.call(window, maxRaf);
+                for (var j = 1; j &lt; maxRaf; j++) {
+                    RawCAF.call(window, j);
+                    count++;
+                }
+            } catch (e) {}
+        }
+        console.log('[Anti-Debug] 已清理 ' + count +
+            ' 个已注册的定时器/动画帧（含正在运行的 debugger 循环）');
+    })();
+
+    // ---------- 9. 看门狗：站点若把全局对象改回去，每 2 秒补装一次 ----------
+    // 用"原始引用"注册，不受站点篡改 setTimeout 的影响
+    RawSetTimeout.call(window, function guard() {
+        if (window.Function    !== HookFunction ||
+            window.eval        !== HookEval     ||
+            window.setTimeout  !== HookSetTimeout ||
+            window.setInterval !== HookSetInterval) {
+            install();
+        }
+        RawSetTimeout.call(window, guard, 2000);
+    }, 2000);
+
+    console.log('[Anti-Debug] 拦截系统已就绪：Function / eval / execScript / 定时器 / 存量循环');
 })();</code></pre>
+    </div>
+</div>
+
+<div class="card">
+    <div class="header">
+        <h2>根治版：Tampermonkey 用户脚本</h2>
+        <button class="copy-btn" id="copyBtn2">一键复制完整脚本</button>
+    </div>
+    <div class="tip">
+        💡 适用于瑞数（RiverSecurity）这类"开机先抓取原生引用"的站点：控制台事后注入时，站点早已把原始
+        <code>eval / Function / setTimeout</code> 存进闭包，改全局变量对它无效。本脚本以
+        <code>@run-at document-start</code> 在站点脚本执行<b>之前</b>注入，hook 先落地，站点后续抓到的就是包装过的函数。
+        装好后建议把 <code>@match</code> 收窄到目标域名（如 <code>*://*.cntaiping.com/*</code>）。
+    </div>
+    <div class="code-container">
+        <pre><code class="language-javascript" id="userscriptBlock"></code></pre>
     </div>
 </div>
 
@@ -107,57 +279,88 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-javascript.min.js"></script>
 
 <script>
-    document.getElementById('copyBtn').addEventListener('click', function() {
-        const code = document.getElementById('codeBlock').innerText;
-        const btn = this;
-    
-        // 统一切换按钮状态的函数
-        const showSuccess = () => {
-            btn.innerText = '复制成功！';
-            btn.classList.add('success');
-            setTimeout(() => {
-                btn.innerText = '一键复制代码';
-                btn.classList.remove('success');
-            }, 2000);
-        };
-    
-        // 1. 优先尝试现代 Clipboard API
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(code)
-                .then(showSuccess)
-                .catch(() => fallbackCopy()); // 现代 API 失败则尝试回退方案
-        } else {
-            fallbackCopy(); // 不支持现代 API 则直接尝试回退方案
+    // 根治版 = 油猴头部 + 上方控制台脚本本体（保持同步，避免两份代码维护不一致）
+    (function initUserScriptBlock() {
+        var header = [
+            '// ==UserScript==',
+            '// @name         Anti-Debugger Shield（document-start 根治版）',
+            '// @namespace    poorhack.github.io',
+            '// @version      2.0',
+            '// @description  在站点脚本（瑞数类）抓取原生引用之前完成 hook，根治无限 debugger',
+            '// @match        *://*/*',
+            '// @run-at       document-start',
+            '// @grant        none',
+            '// ==/UserScript==',
+            ''
+        ].join('\n');
+
+        var el = document.getElementById('userscriptBlock');
+        el.textContent = header + '\n' + document.getElementById('codeBlock').textContent;
+        if (window.Prism) {
+            Prism.highlightElement(el);
         }
-    
-        // 2. 回退方案：使用 document.execCommand('copy')
-        function fallbackCopy() {
-            const textArea = document.createElement("textarea");
-            textArea.value = code;
-            
-            // 确保 textarea 在移动端和各种浏览器中不可见但可操作
-            textArea.style.position = "fixed";
-            textArea.style.left = "-9999px";
-            textArea.style.top = "0";
-            document.body.appendChild(textArea);
-            
-            textArea.focus();
-            textArea.select();
-    
-            try {
-                const successful = document.execCommand('copy');
-                if (successful) {
-                    showSuccess();
-                } else {
-                    throw new Error('execCommand unsuccessful');
-                }
-            } catch (err) {
-                console.error('所有复制方式均失败:', err);
-                alert('复制失败，请手动长按代码区域进行选择复制');
-            } finally {
-                document.body.removeChild(textArea);
+    })();
+
+    // 统一的复制按钮绑定
+    function bindCopyBtn(btnId, getText) {
+        document.getElementById(btnId).addEventListener('click', function () {
+            var code = getText();
+            var btn = this;
+
+            var showSuccess = function () {
+                btn.innerText = '复制成功！';
+                btn.classList.add('success');
+                setTimeout(function () {
+                    btn.innerText = '一键复制代码';
+                    btn.classList.remove('success');
+                }, 2000);
+            };
+
+            // 1. 优先尝试现代 Clipboard API
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(code)
+                    .then(showSuccess)
+                    .catch(function () { fallbackCopy(); }); // 现代 API 失败则尝试回退方案
+            } else {
+                fallbackCopy(); // 不支持现代 API 则直接尝试回退方案
             }
-        }
+
+            // 2. 回退方案：使用 document.execCommand('copy')
+            function fallbackCopy() {
+                var textArea = document.createElement("textarea");
+                textArea.value = code;
+
+                // 确保 textarea 在移动端和各种浏览器中不可见但可操作
+                textArea.style.position = "fixed";
+                textArea.style.left = "-9999px";
+                textArea.style.top = "0";
+                document.body.appendChild(textArea);
+
+                textArea.focus();
+                textArea.select();
+
+                try {
+                    var successful = document.execCommand('copy');
+                    if (successful) {
+                        showSuccess();
+                    } else {
+                        throw new Error('execCommand unsuccessful');
+                    }
+                } catch (err) {
+                    console.error('所有复制方式均失败:', err);
+                    alert('复制失败，请手动长按代码区域进行选择复制');
+                } finally {
+                    document.body.removeChild(textArea);
+                }
+            }
+        });
+    }
+
+    bindCopyBtn('copyBtn', function () {
+        return document.getElementById('codeBlock').textContent;
+    });
+    bindCopyBtn('copyBtn2', function () {
+        return document.getElementById('userscriptBlock').textContent;
     });
 </script>
 
