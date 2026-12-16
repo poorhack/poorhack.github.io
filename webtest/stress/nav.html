@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>v5: non-cancelable traverse + nested pushState in navigate listener</title>
+</head>
+<body style="font-family:monospace;padding:12px">
+<h3>v5 崩溃复现（React:295）</h3>
+<ol id="steps">
+  <li>页面自动建立 #a → #b 两个历史条目</li>
+  <li>2 秒后从 <b>无激活上下文</b>（setTimeout）调用 history.back()，触发 <b>non-cancelable</b> traverse navigate 事件</li>
+  <li>navigate 监听器对 traverse 事件调用 e.intercept() 并<b>同步</b> pushState('#nested') → 嵌套 DispatchNavigateEvent</li>
+  <li>嵌套流程经 AbortOngoingNavigation 清空 ongoing_navigate_event_；外层事件 non-cancelable，preventDefault 为 no-op，继续执行</li>
+  <li>外层 CommitNow → UpdateForNavigation 在 navigation_api.cc:276 捕获的已是嵌套事件 → :298 Finalize 错误对象（no-op）→ 外层 :878 React 撞 :295 CHECK → SIGTRAP</li>
+</ol>
+<p>若 setTimeout 的 back 没触发，可手动按<b>系统返回键/侧滑返回</b>（同样无历史激活 → non-cancelable）。</p>
+<pre id="log"></pre>
+<script>
+(function () {
+  var log = function (m) {
+    document.getElementById('log').textContent += m + '\n';
+  };
+
+  // 核心：navigate 监听器
+  navigation.addEventListener('navigate', function (e) {
+    // 只处理可拦截的同文档导航
+    if (!e.canIntercept) return;
+    // traverse（back/forward）= 外层候选：non-cancelable 时 preventDefault 是 no-op
+    // push（由下方 pushState 产生）= 嵌套 E2：不能再次 pushState，否则无限递归
+    var isTraverse = (e.navigationType === 'traverse');
+    log('navigate: type=' + e.navigationType +
+        ' cancelable=' + e.cancelable +
+        ' url=' + e.destination.url);
+    // 拦截（塞入 handler → navigation_action_handlers_list_ 非空）
+    e.intercept({ handler: function () {
+      log('  intercept handler invoked');
+    }});
+    if (isTraverse) {
+      // 同步嵌套导航：pushState → StateObjectAdded → 直接调 DispatchNavigateEvent
+      // 嵌套派发在 :728 AbortOngoingNavigation 里清空 ongoing_navigate_event_
+      // 外层事件 non-cancelable → preventDefault() no-op → 外层流程存活
+      log('  >> nested pushState from traverse listener');
+      history.pushState(null, '', '#nested');
+      log('  << nested pushState returned');
+    }
+  });
+
+  navigation.addEventListener('navigateerror', function (e) {
+    log('navigateerror: ' + (e.error && e.error.message));
+  });
+  navigation.addEventListener('currententrychange', function (e) {
+    log('currententrychange: to=' + (e.toEntry && e.toEntry.url));
+  });
+
+  // 1) 建立历史条目 #a → #b
+  location.hash = '#a';
+  setTimeout(function () { location.hash = '#b'; }, 100);
+  // 2) 无瞬时激活的 back → non-cancelable traverse
+  setTimeout(function () {
+    log('== history.back() from setTimeout (no activation) ==');
+    history.back();
+  }, 2000);
+})();
+</script>
+</body>
+</html>
