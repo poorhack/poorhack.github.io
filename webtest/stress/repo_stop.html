@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<!--
+  ✅ 确定性复现：navigate 监听里 intercept() 后调用 window.stop()
+
+  机制链（全部同步，逐行对应源码）：
+  1. location.hash 变更 → 浏览器下发 CommitSameDocumentNavigation（崩溃栈同款入口）
+  2. NavigationApi::DispatchNavigateEvent（navigation_api.cc:855）
+       ongoing_navigate_event_ = E1
+  3. navigate 监听器（页面 JS，同步执行）：
+       a. e.intercept({handler})  → intercept_state_ = kIntercepted，handler 入列
+       b. window.stop()           → LocalDOMWindow::stop() (local_dom_window.cc:1392)
+            → FrameLoader::StopAllLoaders(abort_client=true) (frame_loader.cc:1302)
+            → navigation_api.cc:1328 InformAboutCanceledNavigation(kOther)
+            → navigation_api.cc:896-901 AbortOngoingNavigation()
+            → navigation_api.cc:1006 ongoing_navigate_event_ = nullptr   ★ 关键
+  4. 回到 DispatchNavigateEvent：
+       870: HasNavigationActions() == true（intercept_state_ 仍为 kIntercepted）
+       873: MaybeCommitImmediately → CommitNow（ShouldCommitImmediately 恒为 true，
+            NavigateEventCommitBehavior 为 experimental 未启用）
+       282: RunURLAndHistoryUpdateSteps → UpdateForSameDocumentNavigation
+       1204: UpdateForNavigation
+         226: HasEntriesAndEventsDisabled() == false（窗口正常）→ 不提前返回
+         276: NavigateEvent* ongoing_navigate_event = ongoing_navigate_event_ → nullptr
+         294: 派发 currententrychange
+         297: if (ongoing_navigate_event) → nullptr → 跳过
+              FinalizeNavigationActionPromisesList()                        ★ Finalize 被跳过
+  5. 876-878: React() → navigate_event.cc:295
+       CHECK(navigation_action_handlers_list_.empty()) 失败 → SIGTRAP 💥
+
+  预期崩溃栈与线上 report/details/0.json 完全一致：
+  logging::CheckFailure() ← NavigateEvent::React (navigate_event.cc:295)
+  ← NavigationApi::DispatchNavigateEvent (navigation_api.cc:878)
+  ← DocumentLoader::CommitSameDocumentNavigation (document_loader.cc:1864)
+  ← RenderFrameImpl::CommitSameDocumentNavigation (render_frame_impl.cc:3553)
+-->
+<html>
+<body>
+<button id="btn">复现崩溃：intercept + window.stop() + hash 导航</button>
+<pre id="log"></pre>
+<script>
+function log(s) { document.getElementById('log').textContent += s + '\n'; }
+
+navigation.addEventListener('navigate', e => {
+  log('navigate → ' + e.destination.url + ' canIntercept=' + e.canIntercept);
+  if (!e.canIntercept && !e.hashChange) return;
+  // 1) 先 intercept 并传 handler（handler 非空是 CHECK 失败的必要条件）
+  e.intercept({ handler: async () => { log('handler（正常情况下永远执行不到）'); } });
+  // 2) 再同步调用 window.stop() → AbortOngoingNavigation → ongoing_navigate_event_ = nullptr
+  window.stop();
+  log('已调用 intercept + window.stop()，等待崩溃…');
+});
+
+document.getElementById('btn').onclick = () => {
+  // 3) 触发同文档（hash）导航
+  location.hash = 'crash_' + Date.now();
+};
+</script>
+</body>
+</html>
