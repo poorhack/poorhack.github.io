@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<!-- 猜测场景 B：opaque origin（沙箱 iframe / srcdoc，无 allow-same-origin）
+     机制链：
+       sandbox="allow-scripts"（无 allow-same-origin）→ document origin 为 opaque
+       → iframe 内注册 navigate 监听并调用 e.intercept()
+         （canIntercept 对 opaque origin 且仅 fragment 变化时为 true，history_util.cc:52-58）
+       → location.hash 变更 = 同文档导航 → CommitSameDocumentNavigation → navigate 事件派发
+       → intercept 成功 → CommitNow → UpdateForNavigation
+       → HasEntriesAndEventsDisabled() == true（opaque origin，navigation_api.cc:712）
+       → 提前 return，Finalize 被跳过 → React() → CHECK 失败 → SIGTRAP @ navigate_event.cc:295
+-->
+<html>
+<body>
+<button onclick="crashB()">场景B：沙箱(opaque origin) iframe + intercept + hash 导航</button>
+<button onclick="crashB2()">场景B2：data: URL iframe 变体</button>
+<pre id="log"></pre>
+<script>
+function log(s) { document.getElementById('log').textContent += s + '\n'; }
+
+function crashB() {
+  const f = document.createElement('iframe');
+  f.setAttribute('sandbox', 'allow-scripts');  // 关键：无 allow-same-origin → opaque origin
+  f.srcdoc = `<!DOCTYPE html><html><body>
+<script>
+  navigation.addEventListener('navigate', e => {
+    parent.postMessage('[iframe] navigate: ' + e.destination.url +
+      ' canIntercept=' + e.canIntercept + ' hashChange=' + e.hashChange, '*');
+    if (e.canIntercept || e.hashChange) {
+      e.intercept({ handler: async () => {} });
+    }
+  });
+  setTimeout(() => { location.hash = 'x'; }, 100);  // 同文档 fragment 导航
+<\/script></body></html>`;
+  window.addEventListener('message', ev => log(ev.data));
+  document.body.appendChild(f);
+}
+
+function crashB2() {
+  const f = document.createElement('iframe');
+  f.setAttribute('sandbox', 'allow-scripts allow-modals');
+  f.src = 'data:text/html,' + encodeURIComponent(
+    '<script>' +
+    'navigation.addEventListener("navigate", e => {' +
+    '  parent.postMessage("[data] navigate: " + e.destination.url + " canIntercept=" + e.canIntercept, "*");' +
+    '  if (e.canIntercept || e.hashChange) e.intercept({handler: async () => {}});' +
+    '});' +
+    'setTimeout(() => { location.hash = "x"; }, 100);' +
+    '<\/script>');
+  document.body.appendChild(f);
+}
+</script>
+</body>
+</html>
