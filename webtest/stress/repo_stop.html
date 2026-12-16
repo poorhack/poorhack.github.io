@@ -1,70 +1,60 @@
-<!DOCTYPE html>
-<!--
-  v3 复现页（修复 v2 未复现的问题）
-
-  v2 失败原因（a.log 分析结论）：
-  华为浏览器在【每次点击网页】时，1-2ms 后渲染进程都会打一条
-  "Frame loader StopAllLoaders"（frame_loader.cc:1334）——这是浏览器自身的
-  点击停止加载行为（日志中点击前后无关页面上的点击同样出现，且 1-2ms 来不及
-  走完 渲染进程→浏览器进程→CommitSameDocumentNavigation 的 IPC 往返）。
-  浏览器侧同一次 Stop 会把 pending 的同文档导航一并取消 → v2 在 click 处理器里
-  同步设置的 location.hash 在 commit 之前就被取消 → navigate 监听器根本没执行
-  → intercept/window.stop 都没跑到 → 不崩溃。
-  （日志佐证：每次点击只有一条 StopAllLoaders，从未出现第二条——如果监听器
-  执行过，页面里的 window.stop() 也会打一条。）
-
-  v3 修复：
-  1. 点击后延迟 400ms 再改 hash，避开浏览器点击时的一次性 Stop；
-  2. 增加自动模式：load 后 1.5s 自动触发（完全无点击，贴近线上
-     灰产页定时器改 hash 的触发方式）；
-  3. 每步都 console.log（会进 logcat），崩溃与否都有证据链。
-
-  预期崩溃时的 logcat 顺序：
-  [INFO:CONSOLE] [REPRO] navigate → ... canIntercept=true hashChange=true
-  [INFO:CONSOLE] [REPRO] intercept + window.stop() done ...
-  [INFO:frame_loader.cc(1334)] Frame loader StopAllLoaders, url ...   ← 页面的 stop
-  渲染进程 SIGTRAP：logging::CheckFailure() ← NavigateEvent::React (navigate_event.cc:295)
--->
+<!doctype html>
 <html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>React295 repro v4 - currententrychange nested dispatch</title>
+</head>
 <body>
-<div id="status" style="font-weight:bold">自动触发中：页面加载 1.5s 后自动执行（无需点击）</div>
-<button id="btn">手动触发（延迟 400ms 后设置 hash）</button>
-<pre id="log"></pre>
+<p>React:295 CHECK crash repro v4 (currententrychange nested navigate dispatch)</p>
+<!-- anchor for synchronous nested navigate-event dispatch (html_anchor_element.cc:760) -->
+<a id="navlink" href="#nested_0">nested</a>
 <script>
-function log(s) {
-  var line = '[REPRO] ' + s;
-  try { console.log(line); } catch (e) {}
-  document.getElementById('log').textContent += line + '\n';
-}
+(function () {
+  var link = document.getElementById('navlink');
+  var armed = false;
+  var attempts = 0;
+  var MAX = 10;
 
-navigation.addEventListener('navigate', e => {
-  log('navigate → ' + e.destination.url +
-      ' canIntercept=' + e.canIntercept + ' hashChange=' + e.hashChange);
-  if (!e.canIntercept && !e.hashChange) return;
-  // ① intercept 并传 handler（handler 非空是 CHECK 失败的必要条件）
-  e.intercept({ handler: async () => { log('handler 执行（崩溃前不应出现）'); } });
-  // ② 关键：同步 window.stop() → AbortOngoingNavigation → ongoing_navigate_event_ = nullptr
-  window.stop();
-  log('已调用 intercept + window.stop()，预期 SIGTRAP @ navigate_event.cc:295');
-});
+  // Every navigate event (both the outer E1 and the nested E0) registers an
+  // intercept() handler => non-empty navigation_action_handlers_list_.
+  navigation.addEventListener('navigate', function (e) {
+    if (!e.hashChange) return;
+    // async handler: its promise is already resolved when React() attaches
+    // PromiseAll, so ReactDone is queued as a microtask immediately and drains
+    // at the next checkpoint (the currententrychange listener exit).
+    e.intercept({ handler: async function () {} });
+  });
 
-function trigger(delay, tag) {
-  setTimeout(() => {
-    log('设置 location.hash（' + tag + '）');
+  // THE TRIGGER: during the outer event's CommitNow ->
+  // UpdateForNavigation -> currententrychange (line 294, BEFORE the outer
+  // event's FinalizeNavigationActionPromisesList at 297), synchronously
+  // dispatch a NESTED navigate event via anchor.click(). The nested dispatch
+  // aborts + clears ongoing_navigate_event_ (no preventDefault: the outer
+  // event is no longer being dispatched), so the outer event's Finalize at
+  // 297 reads a member that is nullptr / points to the nested event ->
+  // outer handlers never finalize -> React() CHECK(navigate_event.cc:295).
+  navigation.addEventListener('currententrychange', function () {
+    if (!armed) return;
+    armed = false;
+    link.setAttribute('href', '#nested_' + Date.now());
+    link.click();
+  });
+
+  function fire() {
+    if (attempts++ >= MAX) return;
+    armed = true;
+    // browser-initiated same-document (hash) navigation -> E1
     location.hash = 'crash_' + Date.now();
-  }, delay);
-}
+    setTimeout(fire, 3000);
+  }
 
-document.getElementById('btn').onclick = () => {
-  document.getElementById('status').textContent = '手动触发：400ms 后设置 hash';
-  trigger(400, '手动');
-};
-
-// 自动模式：无任何点击，避开浏览器点击时的 Stop 干扰
-window.addEventListener('load', () => {
-  log('页面加载完成，1.5s 后自动触发');
-  trigger(1500, '自动');
-});
+  if (document.readyState === 'complete') {
+    setTimeout(fire, 1500);
+  } else {
+    addEventListener('load', function () { setTimeout(fire, 1500); });
+  }
+})();
 </script>
 </body>
 </html>
