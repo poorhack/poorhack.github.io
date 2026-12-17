@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>capture 属性测试</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; line-height: 1.6; }
+  h1 { font-size: 1.3rem; }
+  .case { border: 1px solid #ddd; border-radius: 8px; padding: 14px 16px; margin: 14px 0; }
+  .case h2 { font-size: 1rem; margin: 0 0 8px; }
+  code { background: #f4f4f4; padding: 2px 5px; border-radius: 4px; font-size: 0.9em; }
+  input[type="file"] { margin: 8px 0; }
+  .result { margin-top: 8px; font-size: 0.9em; color: #333; }
+  .result img { max-width: 180px; max-height: 180px; border: 1px solid #ccc; border-radius: 4px; margin-top: 6px; display: block; }
+  .note { background: #fff8e1; border-left: 4px solid #f0ad4e; padding: 10px 14px; border-radius: 4px; font-size: 0.92em; }
+</style>
+</head>
+<body>
+
+<h1>capture 属性行为测试</h1>
+
+<p class="note">
+  在手机浏览器中逐个点击下面的按钮，观察是拉起相机/摄像机/录音机，还是打开文件选择器。
+  在桌面浏览器中测试时，观察是否全部走普通文件选择对话框（预期：capture 被忽略）。
+</p>
+
+<div class="case">
+  <h2>1. 不写 capture（对照组）</h2>
+  <code>&lt;input type="file" accept="image/*"&gt;</code>
+  <br>
+  <input type="file" accept="image/*" id="f1" onchange="show('r1', this)">
+  <div class="result" id="r1">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>2. capture="camera"</h2>
+  <code>&lt;input type="file" accept="image/*" capture="camera"&gt;</code>
+  <br>
+  <input type="file" accept="image/*" capture="camera" id="f2" onchange="show('r2', this)">
+  <div class="result" id="r2">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>3. capture="user"（前置摄像头）</h2>
+  <code>&lt;input type="file" accept="image/*" capture="user"&gt;</code>
+  <br>
+  <input type="file" accept="image/*" capture="user" id="f3" onchange="show('r3', this)">
+  <div class="result" id="r3">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>4. capture="environment"（后置摄像头）</h2>
+  <code>&lt;input type="file" accept="image/*" capture="environment"&gt;</code>
+  <br>
+  <input type="file" accept="image/*" capture="environment" id="f4" onchange="show('r4', this)">
+  <div class="result" id="r4">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>5. capture="camera" + multiple（冲突组合）</h2>
+  <code>&lt;input type="file" accept="image/*" capture="camera" multiple&gt;</code>
+  <br>
+  <input type="file" accept="image/*" capture="camera" multiple id="f5" onchange="show('r5', this)">
+  <div class="result" id="r5">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>6. capture 无值（等价于 camera）</h2>
+  <code>&lt;input type="file" accept="image/*" capture&gt;</code>
+  <br>
+  <input type="file" accept="image/*" capture id="f6" onchange="show('r6', this)">
+  <div class="result" id="r6">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>7. capture="camera" + accept="video/*"（测试摄像机）</h2>
+  <code>&lt;input type="file" accept="video/*" capture="camera"&gt;</code>
+  <br>
+  <input type="file" accept="video/*" capture="camera" id="f7" onchange="show('r7', this)">
+  <div class="result" id="r7">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>8. capture="camera" + accept="audio/*"（测试录音机）</h2>
+  <code>&lt;input type="file" accept="audio/*" capture="camera"&gt;</code>
+  <br>
+  <input type="file" accept="audio/*" capture="camera" id="f8" onchange="show('r8', this)">
+  <div class="result" id="r8">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>9. 不限制 accept，带 capture="camera"</h2>
+  <code>&lt;input type="file" capture="camera"&gt;</code>
+  <br>
+  <input type="file" capture="camera" id="f9" onchange="show('r9', this)">
+  <div class="result" id="r9">未选择文件</div>
+</div>
+
+<div class="case">
+  <h2>10. 原生属性是否存在（DOM 层面检测）</h2>
+  <code>document.createElement('input').capture</code>
+  <br>
+  <button onclick="checkProp()">检测当前浏览器</button>
+  <div class="result" id="r10">点击按钮检测</div>
+</div>
+
+<script>
+function show(resultId, input) {
+  const el = document.getElementById(resultId);
+  if (!input.files || input.files.length === 0) {
+    el.textContent = '未选择文件（用户取消或未选择）';
+    return;
+  }
+  const files = Array.from(input.files);
+  el.textContent = '已选择 ' + files.length + ' 个文件：' +
+    files.map(f => f.name + ' (' + f.type + ', ' + f.size + ' bytes)').join('； ');
+
+  // 如果是图片，预览第一个
+  const first = files[0];
+  if (first.type.startsWith('image/')) {
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(first);
+    el.appendChild(img);
+  }
+}
+
+function checkProp() {
+  const el = document.getElementById('r10');
+  const input = document.createElement('input');
+  input.type = 'file';
+  const hasProp = 'capture' in input;
+  const ua = navigator.userAgent;
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  el.innerHTML =
+    'DOM 上存在 capture 属性接口：<b>' + hasProp + '</b><br>' +
+    '当前 UA 判定：<b>' + (isMobile ? '移动端' : '桌面端') + '</b><br>' +
+    'UA：<code>' + ua + '</code>';
+}
+</script>
+
+</body>
+</html>
